@@ -1,5 +1,6 @@
 import asyncio
 import contextlib
+import os
 from datetime import datetime, date, timedelta
 
 from aiogram import Bot, Dispatcher, F
@@ -21,6 +22,9 @@ import top_api as api
 BOT_TOKEN = "8991205946:AAFbbmCtSS9CwX6WK9AxB5qit1LE8Ty0nG4"
 # =============================================
 
+
+if not BOT_TOKEN:
+    raise RuntimeError("Не задан BOT_TOKEN. Укажи токен в переменной окружения BOT_TOKEN.")
 
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher(storage=MemoryStorage())
@@ -196,8 +200,11 @@ async def cmd_today(m: Message):
     if not lessons:
         await m.answer(f"На {date.today()} занятий нет.")
         return
-    text = "\n".join(api.format_lesson(l) for l in lessons)
-    await m.answer(f"📅 Расписание на {date.today()}:\n\n{text}")
+    text = "\\n".join(api.format_lesson(l, i) for i, l in enumerate(lessons, 1))
+    await m.answer(
+        f"📅 РАСПИСАНИЕ НА СЕГОДНЯ\\n{date.today().strftime('%d.%m.%Y')}\\n\\n"
+        f"{text}\\n\\n📚 Всего пар: {len(lessons)}"
+    )
 
 
 @dp.message(Command("tomorrow"))
@@ -211,8 +218,11 @@ async def cmd_tomorrow(m: Message):
     if not lessons:
         await m.answer(f"На {d} занятий нет.")
         return
-    text = "\n".join(api.format_lesson(l) for l in lessons)
-    await m.answer(f"📅 Расписание на {d}:\n\n{text}")
+    text = "\\n".join(api.format_lesson(l, i) for i, l in enumerate(lessons, 1))
+    await m.answer(
+        f"📅 РАСПИСАНИЕ НА ЗАВТРА\\n{d.strftime('%d.%m.%Y')}\\n\\n"
+        f"{text}\\n\\n📚 Всего пар: {len(lessons)}"
+    )
 
 
 @dp.message(Command("week"))
@@ -232,8 +242,8 @@ async def cmd_week(m: Message):
     lines = ["📅 Расписание на неделю:"]
     for d in sorted(by_day.keys()):
         lines.append(f"\n🗓 {d}:")
-        for l in by_day[d]:
-            lines.append("  " + api.format_lesson(l))
+        for i, l in enumerate(by_day[d], 1):
+            lines.append(api.format_lesson(l, i))
     await m.answer("\n".join(lines))
 
 

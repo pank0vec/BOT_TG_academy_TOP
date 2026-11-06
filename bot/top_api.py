@@ -193,22 +193,70 @@ def _lessons_of(data):
     )
 
 
-def format_lesson(lesson):
-    ts = field(lesson, "started_at", "time_start", "start_time", "begin_time", default="")
-    te = field(lesson, "finished_at", "time_end", "end_time", "finish_time", default="")
-    subj = field(lesson, "subject_name", "spec_name", "subject", "name", default="—")
-    teacher = field(lesson, "teacher_name", "fio_teach", "prepod", default="")
-    room = field(lesson, "room_name", "auditory_name", "room", "cabinet", default="")
-    d = field(lesson, "date", "date_lesson", "day", default="")
-    num = field(lesson, "lesson", default="")
+def _display_value(value):
+    """Преобразует простые и вложенные значения API в читаемый текст."""
+    if value is None or value == "":
+        return ""
+    if isinstance(value, dict):
+        return str(field(value, "name", "title", "fio", "full_name", "value", default=""))
+    if isinstance(value, list):
+        parts = [_display_value(x) for x in value]
+        return ", ".join(x for x in parts if x)
+    return str(value)
 
-    time_part = f"{ts[:5]}-{te[:5]}" if ts or te else "??:??"
-    num_part = f"{num}. " if num else ""
-    extras = " | ".join(x for x in [teacher, room] if x)
-    line = f"{d}  {num_part}{time_part}  {subj}"
-    if extras:
-        line += f"  ({extras})"
-    return line
+
+def _short_time(value):
+    if value is None or value == "":
+        return ""
+    value = str(value)
+    # API может вернуть как HH:MM, так и дату-время ISO.
+    if "T" in value:
+        value = value.split("T", 1)[1]
+    return value[:5]
+
+
+def format_lesson(lesson, number=None):
+    """Красивый многострочный вывод одной пары (без HTML-разметки)."""
+    subj = _display_value(field(
+        lesson, "subject_name", "spec_name", "subject", "name",
+        "discipline_name", "lesson_name", default="Предмет не указан"
+    )) or "Предмет не указан"
+
+    ts = _short_time(field(
+        lesson, "started_at", "time_start", "start_time", "begin_time",
+        "date_start", "start", default=""
+    ))
+    te = _short_time(field(
+        lesson, "finished_at", "time_end", "end_time", "finish_time",
+        "date_end", "end", default=""
+    ))
+    time_text = f"{ts or '??:??'} – {te or '??:??'}"
+
+    teacher = _display_value(field(
+        lesson, "teacher_name", "fio_teach", "prepod", "teacher",
+        "teachers", "teacher_fio", default=""
+    ))
+    room = _display_value(field(
+        lesson, "room_name", "auditory_name", "room", "cabinet",
+        "classroom", "auditory", default=""
+    ))
+    pair_no = field(lesson, "lesson", "lesson_number", "number", "num")
+    label_no = pair_no if pair_no not in (None, "") else number
+    title = f"{label_no}. {subj}" if label_no else subj
+
+    lines = [
+        "━━━━━━━━━━━━━━━━━━",
+        f"📘 {title}",
+        f"🕒 {time_text}",
+        f"👨‍🏫 Преподаватель: {teacher or 'не указан'}",
+        f"🚪 Кабинет: {room or 'не указан'}",
+    ]
+    return "\\n".join(lines)
+
+
+def _lesson_sort_key(lesson):
+    raw = field(lesson, "started_at", "time_start", "start_time", "begin_time", default="99:99")
+    return _short_time(raw) or "99:99"
 
 
 def lessons_for_day(session, when=None):
