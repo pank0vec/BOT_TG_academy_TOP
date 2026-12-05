@@ -1,6 +1,8 @@
 import requests
 import json
-from datetime import datetime, timedelta, date
+import re
+from datetime import datetime, timedelta, date, time
+from html import unescape
 
 
 API_BASE = "https://msapi.top-academy.ru/api/v2"
@@ -58,23 +60,37 @@ def build_session(token):
 #                   БАЗОВЫЙ GET
 # ============================================================
 
+LAST_API_ERROR = None
+
+
 def api_get(session, path, params=None, quiet=False):
+    """GET к API. Сохраняет понятную причину неудачного запроса."""
+    global LAST_API_ERROR
     if not path.startswith("/"):
         path = "/" + path
     url = f"{API_BASE}{path}"
+    clean_params = {k: v for k, v in (params or {}).items() if v is not None}
     try:
-        r = session.get(url, params=params, timeout=20)
-    except Exception as e:
+        response = session.get(url, params=clean_params, timeout=25)
+    except requests.RequestException as exc:
+        LAST_API_ERROR = f"Сетевая ошибка при запросе {path}: {exc.__class__.__name__}"
         if not quiet:
-            print(f"[!] Сетевая ошибка {path}: {e}")
+            print(f"[!] {LAST_API_ERROR}")
         return None
-    if r.status_code != 200:
+
+    if response.status_code != 200:
+        LAST_API_ERROR = f"API {path}: HTTP {response.status_code}"
         if not quiet:
-            print(f"[!] {path} -> HTTP {r.status_code}")
+            print(f"[!] {LAST_API_ERROR}")
         return None
+
+    LAST_API_ERROR = None
     try:
-        return r.json()
-    except Exception:
+        return response.json()
+    except ValueError:
+        LAST_API_ERROR = f"API {path}: сервер вернул не JSON"
+        if not quiet:
+            print(f"[!] {LAST_API_ERROR}")
         return None
 
 
@@ -85,26 +101,83 @@ def api_get(session, path, params=None, quiet=False):
 def field(obj, *names, default=None):
     if not isinstance(obj, dict):
         return default
-    for n in names:
-        if n in obj and obj[n] is not None and obj[n] != "":
-            return obj[n]
+    for name in names:
+        value = obj.get(name)
+        if value is not None and value != "":
+            return value
     return default
 
 
+def _display_value(value):
+    """Убирает вложенные API-объекты и оставляет человекочитаемое значение."""
+    if value is None or value == "":
+        return ""
+    if isinstance(value, dict):
+        value = field(
+            value, "name", "title", "fio", "fio_teach", "full_name",
+            "teacher_name", "room_name", "auditory_name", "value", default=""
+        )
+        return _display_value(value)
+    if isinstance(value, (list, tuple)):
+        return ", ".join(x for x in (_display_value(v) for v in value) if x)
+    text = unescape(str(value)).replace("\\n", "\n").replace("\\r", "")
+    return " ".join(text.split())
+
+
 def extract_list(data, *keys):
-    if data is None:
-        return []
+    """Извлекает список как из обычного массива, так и из обёрток API."""
     if isinstance(data, list):
         return data
-    if isinstance(data, dict):
-        for k in keys:
-            v = data.get(k)
-            if isinstance(v, list):
-                return v
-        for v in data.values():
-            if isinstance(v, list):
-                return v
+    if not isinstance(data, dict):
+        return []
+
+    preferred = list(keys) + [
+        "homework_list", "lesson_list", "lessons", "items", "list", "result", "data"
+    ]
+    checked = set()
+    for key in preferred:
+        if key in checked:
+            continue
+        checked.add(key)
+        value = data.get(key)
+        if isinstance(value, list):
+            return value
+        if isinstance(value, dict):
+            nested = extract_list(value, *keys)
+            if nested:
+                return nested
     return []
+
+
+def _time_text(value):
+    if value is None or value == "":
+        return ""
+    if isinstance(value, datetime):
+        return value.strftime("%H:%M")
+    text = str(value).strip()
+    if "T" in text:
+        text = text.split("T", 1)[1]
+    match = re.search(r"(\d{1,2}:\d{2})", text)
+    return match.group(1) if match else text[:5]
+
+
+def _date_value(value):
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    if not value:
+        return None
+    try:
+        return date.fromisoformat(str(value)[:10])
+    except (TypeError, ValueError):
+        return None
+
+
+def _lesson_sort_key(lesson):
+    return _time_text(field(
+        lesson, "started_at", "time_start", "start_time", "begin_time", "start", default="99:99"
+    )) or "99:99"
 
 
 # ============================================================
@@ -188,81 +261,49 @@ def get_schedule_by_date(session, when):
 def _lessons_of(data):
     return extract_list(
         data,
-        "lessons", "schedule", "data", "items", "days", "result",
+        "lessons", "lesson_list", "schedule", "data", "items", "days", "result",
         "days_lessons", "lessons_list"
     )
 
 
-def _display_value(value):
-    """Преобразует простые и вложенные значения API в читаемый текст."""
-    if value is None or value == "":
-        return ""
-    if isinstance(value, dict):
-        return str(field(value, "name", "title", "fio", "full_name", "value", default=""))
-    if isinstance(value, list):
-        parts = [_display_value(x) for x in value]
-        return ", ".join(x for x in parts if x)
-    return str(value)
-
-
-def _short_time(value):
-    if value is None or value == "":
-        return ""
-    value = str(value)
-    # API может вернуть как HH:MM, так и дату-время ISO.
-    if "T" in value:
-        value = value.split("T", 1)[1]
-    return value[:5]
-
-
 def format_lesson(lesson, number=None):
-    """Красивый многострочный вывод одной пары (без HTML-разметки)."""
-    subj = _display_value(field(
-        lesson, "subject_name", "spec_name", "subject", "name",
+    """Единый аккуратный блок занятия для Telegram."""
+    subject = _display_value(field(
+        lesson, "spec_name", "subject_name", "name_spec", "subject", "name",
         "discipline_name", "lesson_name", default="Предмет не указан"
     )) or "Предмет не указан"
-
-    ts = _short_time(field(
-        lesson, "started_at", "time_start", "start_time", "begin_time",
-        "date_start", "start", default=""
+    start_time = _time_text(field(
+        lesson, "started_at", "time_start", "start_time", "begin_time", "start", default=""
     ))
-    te = _short_time(field(
-        lesson, "finished_at", "time_end", "end_time", "finish_time",
-        "date_end", "end", default=""
+    end_time = _time_text(field(
+        lesson, "finished_at", "time_end", "end_time", "finish_time", "end", default=""
     ))
-    time_text = f"{ts or '??:??'} – {te or '??:??'}"
+    time_text = f"{start_time or '??:??'}–{end_time or '??:??'}"
 
     teacher = _display_value(field(
-        lesson, "teacher_name", "fio_teach", "prepod", "teacher",
-        "teachers", "teacher_fio", default=""
+        lesson, "fio_teach", "teacher_name", "teacher_fio", "prepod", "teacher", "teachers", default=""
     ))
     room = _display_value(field(
-        lesson, "room_name", "auditory_name", "room", "cabinet",
-        "classroom", "auditory", default=""
+        lesson, "auditory_name", "room_name", "auditory", "room", "cabinet",
+        "classroom", "auditory_number", default=""
     ))
-    pair_no = field(lesson, "lesson", "lesson_number", "number", "num")
-    label_no = pair_no if pair_no not in (None, "") else number
-    title = f"{label_no}. {subj}" if label_no else subj
+    lesson_no = field(lesson, "lesson", "lesson_number", "number", "num", default=number)
+    title = f"{lesson_no}. " if lesson_no not in (None, "") else ""
 
-    lines = [
-        "━━━━━━━━━━━━━━━━━━",
-        f"📘 {title}",
-        f"🕒 {time_text}",
-        f"👨‍🏫 Преподаватель: {teacher or 'не указан'}",
-        f"🚪 Кабинет: {room or 'не указан'}",
-    ]
-    return "\\n".join(lines)
-
-
-def _lesson_sort_key(lesson):
-    raw = field(lesson, "started_at", "time_start", "start_time", "begin_time", default="99:99")
-    return _short_time(raw) or "99:99"
+    return "\n".join([
+        f"{title}📘 {subject}",
+        f"   🕒 {time_text}",
+        f"   👨‍🏫 {teacher or 'Преподаватель не указан'}",
+        f"   🚪 {room or 'Кабинет не указан'}",
+    ])
 
 
 def lessons_for_day(session, when=None):
     when = when or date.today()
     data = get_schedule_by_date(session, when)
-    return _lessons_of(data)
+    if data is None:
+        return None
+    return sorted(_lessons_of(data), key=_lesson_sort_key)
 
 
 def lessons_for_week(session, start=None):
@@ -271,25 +312,25 @@ def lessons_for_week(session, start=None):
     end = start + timedelta(days=6)
 
     data = get_schedule_month(session, start)
+    if data is None:
+        return None
     lessons = _lessons_of(data)
-
     result = []
-    for l in lessons:
-        d = field(l, "date", "date_lesson", "day", default="")
-        if not d:
-            continue
-        try:
-            ld = datetime.strptime(str(d)[:10], "%Y-%m-%d").date()
-        except Exception:
-            continue
-        if start <= ld <= end:
-            result.append(l)
-    return result
+    for lesson in lessons:
+        lesson_date = _date_value(field(lesson, "date", "date_lesson", "day", "lesson_date", default=""))
+        if lesson_date and start <= lesson_date <= end:
+            result.append(lesson)
+    return sorted(result, key=lambda lesson: (
+        _date_value(field(lesson, "date", "date_lesson", "day", "lesson_date", default="")) or date.max,
+        _lesson_sort_key(lesson),
+    ))
 
 
 def find_next_lesson(session, days_ahead=14):
     today = date.today()
     data = get_schedule_month(session, today)
+    if data is None:
+        return None
     lessons = _lessons_of(data)
     if not lessons:
         return None
@@ -297,36 +338,34 @@ def find_next_lesson(session, days_ahead=14):
     now = datetime.now()
     limit = today + timedelta(days=days_ahead)
     upcoming = []
-    for l in lessons:
-        d = field(l, "date", "date_lesson", "day")
-        ts = field(l, "started_at", "time_start", "start_time", "begin_time")
-        if not d or not ts:
+    for lesson in lessons:
+        lesson_date = _date_value(field(lesson, "date", "date_lesson", "day", "lesson_date"))
+        start_time = _time_text(field(
+            lesson, "started_at", "time_start", "start_time", "begin_time", "start"
+        ))
+        if not lesson_date or not start_time:
             continue
         try:
-            dt = datetime.strptime(f"{str(d)[:10]} {ts[:5]}", "%Y-%m-%d %H:%M")
-        except Exception:
+            start_dt = datetime.combine(lesson_date, datetime.strptime(start_time, "%H:%M").time())
+        except ValueError:
             continue
-        if now <= dt <= datetime.combine(limit, datetime.max.time()):
-            upcoming.append((dt, l))
-    if not upcoming:
-        return None
-    upcoming.sort(key=lambda x: x[0])
-    return upcoming[0]
+        if now <= start_dt <= datetime.combine(limit, time.max):
+            upcoming.append((start_dt, lesson))
+
+    return min(upcoming, key=lambda item: item[0]) if upcoming else None
 
 
 # ============================================================
 #                   ДОМАШКИ
 # ============================================================
 
-def get_homework_count(session, group_id, hw_type=0):
+def get_homework_count(session, group_id, hw_type=None):
     return api_get(session, "/count/homework", {"type": hw_type, "group_id": group_id})
 
 
-def get_homework_list(session, group_id, page=1, status=0, hw_type=0):
-    """
-    Точный эндпоинт: /list?page=1&status=&type=&group_id=
-    """
-    return api_get(session, "/list", {
+def get_homework_list(session, group_id, page=1, status=None, hw_type=None):
+    """Список заданий: актуальный маршрут /homework/operations/list."""
+    return api_get(session, "/homework/operations/list", {
         "page": page,
         "status": status,
         "type": hw_type,
@@ -334,55 +373,132 @@ def get_homework_list(session, group_id, page=1, status=0, hw_type=0):
     })
 
 
+def _homework_items(data):
+    return extract_list(data, "homework_list", "homework", "items", "data", "tasks", "result", "list")
+
+
+def all_homework(session, group_id, status=None, hw_type=None, max_pages=20):
+    """Загружает страницы списка ДЗ. status=None означает все доступные статусы."""
+    collected = []
+    seen_ids = set()
+    for page in range(1, max_pages + 1):
+        data = get_homework_list(
+            session, group_id, page=page, status=status, hw_type=hw_type
+        )
+        if data is None:
+            if collected:
+                # Некоторые версии API отвечают 404 на страницу за последней.
+                LAST_API_ERROR = None
+            break
+        items = _homework_items(data)
+        if not items:
+            break
+
+        added = 0
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            item_id = item.get("id")
+            if item_id is not None and item_id in seen_ids:
+                continue
+            if item_id is not None:
+                seen_ids.add(item_id)
+            collected.append(item)
+            added += 1
+        # Если сервер игнорирует page и возвращает ту же страницу, прекращаем цикл.
+        if added == 0:
+            break
+
+    return collected
+
+
+def _parse_deadline(value):
+    """ДЗ обычно содержит только дату; в таком случае дедлайн — конец этого дня."""
+    if isinstance(value, datetime):
+        parsed = value
+    elif isinstance(value, date):
+        parsed = datetime.combine(value, time(23, 59, 59))
+    elif value:
+        raw = str(value).strip()
+        try:
+            parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        except ValueError:
+            parsed_date = _date_value(raw)
+            if not parsed_date:
+                return None
+            parsed = datetime.combine(parsed_date, time(23, 59, 59))
+    else:
+        return None
+
+    # Приводим timezone-aware значения к локальному времени процесса.
+    if parsed.tzinfo is not None:
+        parsed = parsed.astimezone().replace(tzinfo=None)
+    elif parsed.hour == 0 and parsed.minute == 0 and parsed.second == 0:
+        # Дата ISO без времени тоже означает последний момент указанного дня.
+        parsed = parsed.replace(hour=23, minute=59, second=59)
+    return parsed
+
+
 def homework_with_deadlines(session, group_id, hours_before=72):
-    """
-    Возвращает список домашек с дедлайном в пределах N часов.
-    Элемент: (deadline_datetime, hw_dict, hours_left)
-    Проходит по статусам 3 (активные), 2 (на проверке), 0 (новые).
-    """
+    """Возвращает активные задания, срок которых наступит в заданное число часов."""
     now = datetime.now()
     soon = []
+    items = all_homework(session, group_id, status=None)
 
-    for status in (3, 2, 0):
-        data = get_homework_list(session, group_id, status=status)
-        items = extract_list(data, "homework", "items", "data", "tasks", "result")
-
-        for hw in items:
-            deadline_str = hw.get("completion_time") or hw.get("overdue_time")
-            if not deadline_str:
-                continue
-            try:
-                dt = datetime.strptime(str(deadline_str)[:10], "%Y-%m-%d").replace(
-                    hour=23, minute=59
-                )
-            except Exception:
-                continue
-
-            delta_h = (dt - now).total_seconds() / 3600
-            if 0 <= delta_h <= hours_before:
-                soon.append((dt, hw, delta_h))
-
-    # убираем дубликаты по id
-    seen = set()
-    unique = []
-    for dt, hw, dh in soon:
-        hwid = hw.get("id")
-        if hwid in seen:
+    for homework in items:
+        status = homework.get("status", homework.get("common_status"))
+        try:
+            status = int(status) if status is not None else None
+        except (TypeError, ValueError):
+            status = None
+        if status in (0, 1, 5):  # просрочено, проверено, удалено
             continue
-        seen.add(hwid)
-        unique.append((dt, hw, dh))
 
-    unique.sort(key=lambda x: x[0])
-    return unique
+        deadline = _parse_deadline(
+            homework.get("completion_time") or homework.get("overdue_time")
+        )
+        if not deadline:
+            continue
+        hours_left = (deadline - now).total_seconds() / 3600
+        if 0 <= hours_left <= hours_before:
+            soon.append((deadline, homework, hours_left))
+
+    soon.sort(key=lambda item: item[0])
+    return soon
 
 
-def all_homework(session, group_id, status=4):
-    """
-    Все домашки (status=4 — «Все»).
-    Возвращает список элементов из API.
-    """
-    data = get_homework_list(session, group_id, status=status)
-    return extract_list(data, "items", "data", "result", "homework", "tasks")
+def format_user_profile(user_info):
+    """Показывает только нужные поля профиля, не печатает весь JSON API."""
+    if not isinstance(user_info, dict):
+        return "👤 Профиль\nНе удалось получить данные профиля. Попробуй ещё раз позже."
+
+    current_group = user_info.get("current_group") or {}
+    if not isinstance(current_group, dict):
+        current_group = {}
+
+    full_name = _display_value(field(
+        current_group, "full_name", "fio", "student_name", default=""
+    ) or field(user_info, "full_name", "fio", "student_name", "name", default=""))
+    group_name = _display_value(field(
+        current_group, "name", "group_name", "title", default=""
+    ) or field(user_info, "group_name", "current_group_name", default=""))
+    stream_name = _display_value(field(
+        current_group, "stream_name", "stream", default=""
+    ) or field(user_info, "stream_name", "stream", default=""))
+    level = _display_value(field(current_group, "level", "level_name", default=""))
+
+    lines = ["👤 МОЙ ПРОФИЛЬ"]
+    if full_name:
+        lines.append(f"Имя: {full_name}")
+    if group_name:
+        lines.append(f"Группа: {group_name}")
+    if stream_name:
+        lines.append(f"Поток: {stream_name}")
+    if level:
+        lines.append(f"Уровень: {level}")
+    if len(lines) == 1:
+        lines.append("Основная информация профиля пока недоступна.")
+    return "\n".join(lines)
 
 
 # ============================================================

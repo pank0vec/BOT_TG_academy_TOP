@@ -19,12 +19,14 @@ import top_api as api
 
 
 # ================= НАСТРОЙКИ =================
-BOT_TOKEN = "8991205946:AAFbbmCtSS9CwX6WK9AxB5qit1LE8Ty0nG4"
+BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 # =============================================
 
 
 if not BOT_TOKEN:
-    raise RuntimeError("Не задан BOT_TOKEN. Укажи токен в переменной окружения BOT_TOKEN.")
+    raise RuntimeError(
+        "Не задан BOT_TOKEN. Укажи новый токен Telegram в переменной окружения BOT_TOKEN."
+    )
 
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher(storage=MemoryStorage())
@@ -181,6 +183,44 @@ def require_auth(m: Message):
     return get_user_session(m.from_user.id)
 
 
+def russian_weekday(value: date) -> str:
+    names = ["понедельник", "вторник", "среда", "четверг", "пятница", "суббота", "воскресенье"]
+    return names[value.weekday()].capitalize()
+
+
+async def send_day_schedule(m: Message, target: date, lessons, label: str):
+    if not lessons:
+        await m.answer(
+            f"📅 РАСПИСАНИЕ — {label}\n{russian_weekday(target)}, {target:%d.%m.%Y}\n\nЗанятий нет."
+        )
+        return
+
+    blocks = [api.format_lesson(lesson, i) for i, lesson in enumerate(lessons, 1)]
+    # Чистим старый формат "\\n" на случай, если он уже попал в текстовые поля API.
+    blocks = [block.replace("\\n", "\n").replace("\\r", "") for block in blocks]
+    message = (
+        f"📅 РАСПИСАНИЕ — {label}\n"
+        f"{russian_weekday(target)}, {target:%d.%m.%Y}\n"
+        f"━━━━━━━━━━━━━━━━━━\n"
+        + "\n━━━━━━━━━━━━━━━━━━\n".join(blocks)
+        + f"\n━━━━━━━━━━━━━━━━━━\n📚 Всего пар: {len(lessons)}"
+    )
+    # Telegram ограничивает обычное сообщение 4096 символами.
+    if len(message) <= 4000:
+        await m.answer(message)
+        return
+    chunk = f"📅 РАСПИСАНИЕ — {label}\n{target:%d.%m.%Y}\n"
+    for block in blocks:
+        candidate = chunk + "\n━━━━━━━━━━━━━━━━━━\n" + block
+        if len(candidate) > 3900 and chunk.strip():
+            await m.answer(chunk)
+            chunk = block
+        else:
+            chunk = candidate
+    if chunk:
+        await m.answer(chunk)
+
+
 # ================= КОМАНДЫ =================
 @dp.message(Command("menu"))
 async def cmd_menu(m: Message):
@@ -196,15 +236,12 @@ async def cmd_today(m: Message):
     if not s:
         await m.answer("Сначала войди: /start")
         return
-    lessons = api.lessons_for_day(s["session"], date.today())
-    if not lessons:
-        await m.answer(f"На {date.today()} занятий нет.")
+    target = date.today()
+    lessons = api.lessons_for_day(s["session"], target)
+    if lessons is None:
+        await m.answer("Не удалось загрузить расписание. Попробуй ещё раз позже.")
         return
-    text = "\\n".join(api.format_lesson(l, i) for i, l in enumerate(lessons, 1))
-    await m.answer(
-        f"📅 РАСПИСАНИЕ НА СЕГОДНЯ\\n{date.today().strftime('%d.%m.%Y')}\\n\\n"
-        f"{text}\\n\\n📚 Всего пар: {len(lessons)}"
-    )
+    await send_day_schedule(m, target, lessons, "СЕГОДНЯ")
 
 
 @dp.message(Command("tomorrow"))
@@ -213,16 +250,12 @@ async def cmd_tomorrow(m: Message):
     if not s:
         await m.answer("Сначала войди: /start")
         return
-    d = date.today() + timedelta(days=1)
-    lessons = api.lessons_for_day(s["session"], d)
-    if not lessons:
-        await m.answer(f"На {d} занятий нет.")
+    target = date.today() + timedelta(days=1)
+    lessons = api.lessons_for_day(s["session"], target)
+    if lessons is None:
+        await m.answer("Не удалось загрузить расписание. Попробуй ещё раз позже.")
         return
-    text = "\\n".join(api.format_lesson(l, i) for i, l in enumerate(lessons, 1))
-    await m.answer(
-        f"📅 РАСПИСАНИЕ НА ЗАВТРА\\n{d.strftime('%d.%m.%Y')}\\n\\n"
-        f"{text}\\n\\n📚 Всего пар: {len(lessons)}"
-    )
+    await send_day_schedule(m, target, lessons, "ЗАВТРА")
 
 
 @dp.message(Command("week"))
@@ -232,19 +265,44 @@ async def cmd_week(m: Message):
         await m.answer("Сначала войди: /start")
         return
     lessons = api.lessons_for_week(s["session"])
+    if lessons is None:
+        await m.answer(f"Не удалось загрузить расписание: {api.LAST_API_ERROR or 'ошибка API'}")
+        return
     if not lessons:
         await m.answer("На эту неделю занятий нет.")
         return
+
     by_day = {}
-    for l in lessons:
-        d = api.field(l, "date", "date_lesson", "day", default="?")
-        by_day.setdefault(d, []).append(l)
-    lines = ["📅 Расписание на неделю:"]
-    for d in sorted(by_day.keys()):
-        lines.append(f"\n🗓 {d}:")
-        for i, l in enumerate(by_day[d], 1):
-            lines.append(api.format_lesson(l, i))
-    await m.answer("\n".join(lines))
+    for lesson in lessons:
+        d = api.field(lesson, "date", "date_lesson", "day", "lesson_date", default="")
+        d = str(d)[:10]
+        by_day.setdefault(d, []).append(lesson)
+
+    lines = ["🗓 РАСПИСАНИЕ НА НЕДЕЛЮ"]
+    for day_text in sorted(by_day):
+        try:
+            day = date.fromisoformat(day_text)
+            heading = f"{russian_weekday(day)}, {day:%d.%m.%Y}"
+        except ValueError:
+            heading = day_text or "Дата не указана"
+        lines.append(f"\n📅 {heading}")
+        lines.append("━━━━━━━━━━━━━━━━━━")
+        for i, lesson in enumerate(by_day[day_text], 1):
+            lines.append(api.format_lesson(lesson, i))
+            lines.append("━━━━━━━━━━━━━━━━━━")
+
+    message = "\n".join(lines).replace("\\n", "\n")
+    # Отправляем несколько сообщений, если неделя длинная.
+    chunk = ""
+    for line in message.splitlines():
+        candidate = f"{chunk}\n{line}" if chunk else line
+        if len(candidate) > 3900 and chunk:
+            await m.answer(chunk)
+            chunk = line
+        else:
+            chunk = candidate
+    if chunk:
+        await m.answer(chunk)
 
 
 @dp.message(Command("next"))
@@ -254,14 +312,18 @@ async def cmd_next(m: Message):
         await m.answer("Сначала войди: /start")
         return
     pair = api.find_next_lesson(s["session"])
+    if pair is None and api.LAST_API_ERROR:
+        await m.answer(f"Не удалось загрузить расписание: {api.LAST_API_ERROR}")
+        return
     if not pair:
         await m.answer("Ближайших пар в ближайшие 14 дней нет.")
         return
     dt, l = pair
     mins = int((dt - datetime.now()).total_seconds() // 60)
     h, mm = divmod(mins, 60)
+    lesson_text = api.format_lesson(l).replace("\\n", "\n")
     await m.answer(
-        f"🔔 Ближайшая пара:\n{api.format_lesson(l)}\n\n⏳ До начала: {h} ч {mm} мин"
+        f"🔔 БЛИЖАЙШАЯ ПАРА\n━━━━━━━━━━━━━━━━━━\n{lesson_text}\n━━━━━━━━━━━━━━━━━━\n⏳ До начала: {h} ч {mm} мин"
     )
 
 
@@ -328,14 +390,20 @@ async def cmd_count(m: Message):
         5: "Удалено",
     }
 
-    if not isinstance(data, list):
-        await m.answer(f"📚 Ответ сервера: {data}")
+    if data is None:
+        await m.answer(f"Не удалось получить счётчики: {api.LAST_API_ERROR or 'ошибка API'}")
         return
 
     counters = {}
-    for item in data:
+    for item in api.extract_list(data, "counter_list", "data", "items", "result"):
+        if not isinstance(item, dict):
+            continue
         t = item.get("counter_type")
         c = item.get("counter", 0)
+        try:
+            t = int(t)
+        except (TypeError, ValueError):
+            continue
         counters[t] = c
 
     lines = ["📚 Домашки по статусам:"]
@@ -358,32 +426,41 @@ async def cmd_hw(m: Message):
         await m.answer("Не известен group_id. Выбери группу: /groups")
         return
 
-    soon = api.homework_with_deadlines(s["session"], s["group_id"], hours_before=72)
+    soon = api.homework_with_deadlines(s["session"], s["group_id"], hours_before=24)
     if not soon:
-        await m.answer("Нет домашек с дедлайном в ближайшие 72 ч.")
+        if api.LAST_API_ERROR:
+            await m.answer(f"Не удалось загрузить домашние задания: {api.LAST_API_ERROR}")
+        else:
+            await m.answer("⏰ На ближайшие 24 часа заданий с дедлайном нет.")
         return
 
-    lines = [f"⏰ Домашки с дедлайном в ближайшие 72 ч ({len(soon)}):"]
-    for dt, hw, dh in soon:
-        subj = hw.get("name_spec") or "—"
-        theme = hw.get("theme") or "—"
-        teacher = hw.get("fio_teach") or ""
-
-        if dh < 1:
-            left = f"{int(dh * 60)} мин"
-        elif dh < 24:
-            left = f"{int(dh)} ч"
+    lines = [f"⏰ ДЕДЛАЙНЫ НА БЛИЖАЙШИЕ 24 ЧАСА · {len(soon)}"]
+    for deadline, homework, hours_left in soon:
+        subject = api._display_value(homework.get("name_spec")) or "Предмет не указан"
+        theme = api._display_value(homework.get("theme")) or "Тема не указана"
+        teacher = api._display_value(homework.get("fio_teach"))
+        if hours_left < 1:
+            left = f"{max(1, int(hours_left * 60))} мин"
+        elif hours_left < 24:
+            left = f"{int(hours_left)} ч"
         else:
-            left = f"{int(dh / 24)} дн"
+            left = f"{hours_left / 24:.1f} дн"
 
-        line = f"\n📌 {subj}"
-        line += f"\n   {theme[:80]}"
-        line += f"\n   до {dt.strftime('%Y-%m-%d')} — осталось {left}"
+        lines.extend([
+            "━━━━━━━━━━━━━━━━━━",
+            f"📘 {subject}",
+            f"📝 {theme[:180]}",
+            f"📅 Сдать до: {deadline:%d.%m.%Y}",
+            f"⏳ Осталось: {left}",
+        ])
         if teacher:
-            line += f"\n   {teacher}"
-        lines.append(line)
+            lines.append(f"👨‍🏫 {teacher}")
 
-    await m.answer("\n".join(lines))
+    message = "\n".join(lines)
+    if len(message) <= 3900:
+        await m.answer(message)
+    else:
+        await m.answer(message[:3900] + "\n… список сокращён")
 
 
 @dp.message(Command("hw_all"))
@@ -396,23 +473,40 @@ async def cmd_hw_all(m: Message):
         await m.answer("Не известен group_id. Выбери группу: /groups")
         return
 
-    items = api.all_homework(s["session"], s["group_id"], status=4)
-
+    items = api.all_homework(s["session"], s["group_id"], status=None)
     if not items:
-        await m.answer("Домашек не найдено.")
+        if api.LAST_API_ERROR:
+            await m.answer(f"Не удалось получить список заданий: {api.LAST_API_ERROR}")
+        else:
+            await m.answer("📚 В этой группе пока нет домашних заданий.")
         return
 
-    lines = [f"📖 Все домашки ({len(items)}):"]
-    for hw in items[:20]:
-        subj = hw.get("name_spec") or "—"
-        theme = hw.get("theme") or "—"
-        dl = hw.get("completion_time") or "—"
-        lines.append(f"\n📌 {subj}\n   {theme[:80]}\n   до {dl}")
+    lines = [f"📚 ВСЕ ДОМАШНИЕ ЗАДАНИЯ · {len(items)}"]
+    for index, homework in enumerate(items, 1):
+        subject = api._display_value(homework.get("name_spec")) or "Предмет не указан"
+        theme = api._display_value(homework.get("theme")) or "Тема не указана"
+        due = api._display_value(homework.get("completion_time")) or "Срок не указан"
+        teacher = api._display_value(homework.get("fio_teach"))
+        lines.extend([
+            "━━━━━━━━━━━━━━━━━━",
+            f"{index}. 📘 {subject}",
+            f"📝 {theme[:180]}",
+            f"📅 Срок: {due}",
+        ])
+        if teacher:
+            lines.append(f"👨‍🏫 {teacher}")
 
-    if len(items) > 20:
-        lines.append(f"\n…и ещё {len(items) - 20}")
-
-    await m.answer("\n".join(lines))
+    # Отправляем сообщениями, не превышая лимит Telegram.
+    chunk = ""
+    for line in lines:
+        candidate = f"{chunk}\n{line}" if chunk else line
+        if len(candidate) > 3900 and chunk:
+            await m.answer(chunk)
+            chunk = line
+        else:
+            chunk = candidate
+    if chunk:
+        await m.answer(chunk)
 
 
 @dp.message(Command("whoami"))
@@ -422,7 +516,10 @@ async def cmd_whoami(m: Message):
         await m.answer("Сначала войди: /start")
         return
     ui = api.get_user_info(s["session"])
-    await m.answer(str(ui)[:3500])
+    if ui is None:
+        await m.answer(f"Не удалось загрузить профиль: {api.LAST_API_ERROR or 'ошибка API'}")
+        return
+    await m.answer(api.format_user_profile(ui))
 
 
 @dp.message(Command("groups"))
